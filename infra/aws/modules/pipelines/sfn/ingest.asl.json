@@ -1,0 +1,55 @@
+{
+  "Comment": "Ingest: validate + load an uploaded CSV/JSON file (rejects -> quarantine/), then batch-score the new rows.",
+  "StartAt": "ValidateAndLoad",
+  "States": {
+    "ValidateAndLoad": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ingest_fn}",
+        "Payload": {
+          "bucket.$": "$.detail.bucket.name",
+          "key.$": "$.detail.object.key"
+        }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "IngestFailed" }],
+      "Next": "AnyAccepted"
+    },
+    "AnyAccepted": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.accepted", "NumericGreaterThan": 0, "Next": "ScoreNew" }],
+      "Default": "Done"
+    },
+    "ScoreNew": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${score_new_fn}",
+        "Payload": { "transaction_ids_s3_uri.$": "$.accepted_ids_s3_uri" }
+      },
+      "ResultPath": "$.scoring",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "ScoringFailed" }],
+      "Next": "Done"
+    },
+    "Done": { "Type": "Succeed" },
+    "IngestFailed": { "Type": "Fail", "Error": "IngestFailed", "Cause": "Validation/load Lambda failed; see its CloudWatch logs." },
+    "ScoringFailed": { "Type": "Fail", "Error": "ScoringFailed", "Cause": "Rows were loaded but batch scoring failed; re-run score_new." }
+  }
+}

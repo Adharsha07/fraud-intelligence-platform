@@ -1,0 +1,32 @@
+# PLACEHOLDERS ONLY. No real account IDs, ARNs, e-mails or secrets. Copy to terraform.tfvars
+# (git-ignored) ONLY after explicit user approval of the cost escalation in docs/COST_REPORT.md.
+
+region              = "us-east-1"
+allowed_account_ids = ["000000000000"] # placeholder - replace with the single approved account
+
+ui_domain_name        = "fraud-ui.example.com"
+ui_certificate_arn    = "arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000"
+cognito_domain_prefix = "fraudintel-dev-example"
+
+# Images must be pinned by digest (@sha256:...), built from this repo and pushed to the ECR repos
+# this config creates (two-phase: create ECR first, push, then the rest).
+api_image          = "000000000000.dkr.ecr.us-east-1.amazonaws.com/fraudintel-dev/api@sha256:<digest>"
+ui_image           = "000000000000.dkr.ecr.us-east-1.amazonaws.com/fraudintel-dev/ui@sha256:<digest>"
+pipeline_image_uri = "000000000000.dkr.ecr.us-east-1.amazonaws.com/fraudintel-dev/pipelines@sha256:<digest>"
+training_image_uri = "000000000000.dkr.ecr.us-east-1.amazonaws.com/fraudintel-dev/pipelines@sha256:<digest>"
+
+bedrock_chat_model_id  = "amazon.nova-micro-v1:0"
+bedrock_embed_model_id = "amazon.titan-embed-text-v2:0"
+
+ui_allowed_cidrs = ["203.0.113.0/24"] # documentation range placeholder
+
+# Cost guards
+db_min_acu                = 0
+db_max_acu                = 2
+api_desired_count         = 1
+api_max_count             = 2
+enable_waf                = true
+enable_sagemaker_endpoint = false
+enable_retrain_schedule   = false
+monthly_budget_usd        = 10
+alarm_emails              = ["alerts@example.com"]

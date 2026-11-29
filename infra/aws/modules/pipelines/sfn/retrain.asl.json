@@ -1,0 +1,106 @@
+{
+  "Comment": "Retrain: export snapshot -> SageMaker training -> evaluate (if_better) -> register PendingManualApproval -> HUMAN APPROVAL (task token) -> promote.",
+  "StartAt": "ExportTrainingData",
+  "States": {
+    "ExportTrainingData": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "${export_fn}", "Payload": { "execution.$": "$$.Execution.Name" } },
+      "ResultSelector": { "train_s3_uri.$": "$.Payload.train_s3_uri" },
+      "ResultPath": "$.export",
+      "Retry": [{ "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2 }],
+      "Next": "Train"
+    },
+    "Train": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sagemaker:createTrainingJob.sync",
+      "Parameters": {
+        "TrainingJobName.$": "States.Format('${training_job_prefix}-{}', $$.Execution.Name)",
+        "AlgorithmSpecification": { "TrainingImage": "${training_image_uri}", "TrainingInputMode": "File" },
+        "RoleArn": "${training_role_arn}",
+        "EnableNetworkIsolation": true,
+        "InputDataConfig": [
+          {
+            "ChannelName": "train",
+            "DataSource": {
+              "S3DataSource": { "S3DataType": "S3Prefix", "S3Uri.$": "$.export.train_s3_uri", "S3DataDistributionType": "FullyReplicated" }
+            }
+          }
+        ],
+        "OutputDataConfig": { "S3OutputPath": "s3://${models_bucket}/models/", "KmsKeyId": "${kms_key_arn}" },
+        "ResourceConfig": { "InstanceCount": 1, "InstanceType": "${training_instance_type}", "VolumeSizeInGB": 10, "VolumeKmsKeyId": "${kms_key_arn}" },
+        "StoppingCondition": { "MaxRuntimeInSeconds": 3600 }
+      },
+      "ResultSelector": {
+        "job_name.$": "$.TrainingJobName",
+        "model_artifacts.$": "$.ModelArtifacts.S3ModelArtifacts"
+      },
+      "ResultPath": "$.training",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "TrainingFailed" }],
+      "Next": "EvaluateAndRegister"
+    },
+    "EvaluateAndRegister": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Comment": "Reads metrics.json; if pr_auc >= current - tolerance, registers a model package as PendingManualApproval.",
+      "Parameters": { "FunctionName": "${evaluate_fn}", "Payload.$": "$.training" },
+      "ResultSelector": {
+        "is_better.$": "$.Payload.is_better",
+        "model_package_arn.$": "$.Payload.model_package_arn",
+        "metrics.$": "$.Payload.metrics"
+      },
+      "ResultPath": "$.evaluation",
+      "Next": "IsBetter"
+    },
+    "IsBetter": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.evaluation.is_better", "BooleanEquals": true, "Next": "WaitForHumanApproval" }],
+      "Default": "NotPromoted"
+    },
+    "WaitForHumanApproval": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Comment": "request_approval stores the task token (Aurora) and notifies admins. An admin decides in the UI; the API calls SendTaskSuccess {approved, approver} or SendTaskFailure(error=Rejected).",
+      "Parameters": {
+        "FunctionName": "${request_approval_fn}",
+        "Payload": {
+          "task_token.$": "$$.Task.Token",
+          "execution_id.$": "$$.Execution.Id",
+          "model_package_arn.$": "$.evaluation.model_package_arn",
+          "metrics.$": "$.evaluation.metrics"
+        }
+      },
+      "TimeoutSeconds": ${approval_timeout_s},
+      "ResultPath": "$.approval",
+      "Catch": [
+        { "ErrorEquals": ["Rejected"], "ResultPath": "$.approval_error", "Next": "NotPromoted" },
+        { "ErrorEquals": ["States.Timeout"], "ResultPath": "$.approval_error", "Next": "ApprovalExpired" }
+      ],
+      "Next": "Approved"
+    },
+    "Approved": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.approval.approved", "BooleanEquals": true, "Next": "PromoteModel" }],
+      "Default": "NotPromoted"
+    },
+    "PromoteModel": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Comment": "Sets the model package to Approved and updates models/current.json; the API reloads on next request.",
+      "Parameters": {
+        "FunctionName": "${promote_fn}",
+        "Payload": {
+          "model_package_arn.$": "$.evaluation.model_package_arn",
+          "approver.$": "$.approval.approver"
+        }
+      },
+      "ResultPath": "$.promotion",
+      "Retry": [{ "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2 }],
+      "Next": "Promoted"
+    },
+    "Promoted": { "Type": "Succeed" },
+    "NotPromoted": { "Type": "Succeed", "Comment": "Not better, or rejected by a human. Previous model stays current; the new version is kept in the registry." },
+    "ApprovalExpired": { "Type": "Fail", "Error": "ApprovalExpired", "Cause": "No human decision within the approval timeout." },
+    "TrainingFailed": { "Type": "Fail", "Error": "TrainingFailed", "Cause": "SageMaker training job failed; see /aws/sagemaker/TrainingJobs logs." }
+  }
+}

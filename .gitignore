@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+# Secrets
+.env
+*.pem
+# Data / models / caches (generated locally)
+data/raw/
+data/processed/
+data/*.db
+data/*.sqlite*
+data/vectorstore/
+artifacts/models/
+*.joblib
+*.pkl
+*.gguf
+reports/generated/
+# Terraform (design only, never applied)
+infra/aws/**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+# --- added by devops (T10) ---
+.env.*
+!.env.example
+data/*.db-*
+data/*.db-wal
+data/*.db-shm
+reports/generated/
+.streamlit/secrets.toml
+*.tfplan
+.terraform.lock.hcl.bak
+crash.log
+build/
+dist/

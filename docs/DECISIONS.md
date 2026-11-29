@@ -1,0 +1,23 @@
+# Architecture Decision Records
+
+Owner: project-director. Source: docs/ARCHITECTURE.md §11, docs/COST_REPORT.md. Date: 2026-11-26.
+
+| # | Decision | Context / rationale | Alternatives | Consequences |
+|---|---|---|---|---|
+| ADR-001 | Modular monolith (`src/fraudintel`) used by API + CLI; Streamlit is a separate process that talks only HTTP | 8 GB RAM, simple run; mirrors AWS UI/API split | Microservices; UI importing package | Simple; clean UI/API boundary |
+| ADR-002 | stdlib `sqlite3` (WAL), hand-written SQL, no ORM | Few tables, zero deps, no container | SQLAlchemy; Postgres in Docker | More manual SQL |
+| ADR-003 | Vector store = SQLite table + NumPy brute-force cosine | <500 chunks; deterministic; light | ChromaDB, FAISS | Won't scale past ~100k chunks; retriever abstraction allows swap to pgvector/OpenSearch |
+| ADR-004 | ML backend auto-select: XGBoost if importable with libomp, else sklearn `GradientBoostingClassifier`; SHAP TreeExplainer for both. **Director: libomp NOT installed in this run (system change avoided); sklearn is the default/guaranteed path** | libomp absent on machine | LightGBM (needs libomp); HistGB (weak SHAP) | Two code paths behind one protocol |
+| ADR-005 | Pluggable LLM/embedding providers with deterministic fallbacks (TemplateLLM, HashingEmbedder, BM25) | AC9, AC12 offline | Hard dependency on Ollama | Less fluent narrative offline; index records embedder id |
+| ADR-006 | Direct Ollama HTTP via httpx, no LangChain | Fewer deps; JSON-schema structured output | langchain-ollama | Own small client code |
+| ADR-007 | LangGraph linear graph + `interrupt()` + SqliteSaver (separate DB); thread_id = investigation_id | Durable human-in-the-loop | Hand-rolled FSM; Step Functions | Pinned LangGraph API |
+| ADR-008 | Deterministic recommendation matrix; LLM only writes narrative; human approval mandatory | Limit hallucination & prompt-injection impact | LLM chooses action | Explainable, testable actions |
+| ADR-009 | Investigations run as FastAPI BackgroundTasks, 202 + polling | LLM latency 10–40 s on M2 | Celery/RQ | In-process; orphaned runs marked failed on restart |
+| ADR-010 | API key on all endpoints except /health; bind 127.0.0.1; 401 missing / 403 invalid | Local demo security | No auth; OAuth | Simple; documented as non-production |
+| ADR-011 | Time-based split; features from strictly prior history via one shared function; versioned registry with `if_better` promotion, versions never deleted | Avoid leakage & train/serve skew | Random split | Realistic metrics |
+| ADR-012 | AWS is design-only: Terraform written, never planned/applied, no remote backend | $0 budget; COST_REPORT verdict PAID | Provision | Pending user approval |
+| ADR-013 | Chat model `llama3.2:3b` (not `qwen2.5:3b`); embeddings `nomic-embed-text` | COST_REPORT: Qwen2.5-3B is under the Qwen Research licence; Llama 3.2 Community licence permits commercial use | qwen2.5:3b; qwen2.5:1.5b (Apache) | README must carry "Built with Llama" notice |
+| ADR-014 | Self-generated synthetic transactions and self-authored policy docs | No real data; licence-clean; no Kaggle account | Kaggle CC fraud, PaySim | Data realism limited to designed patterns |
+| ADR-015 | Fix cycle 1 / R2: the API rebuilds its cached `InvestigationService` when the policy retriever (index stamp) or the LLM provider selection (class + name) changes. One LangGraph checkpointer is shared across rebuilds. No retriever/LLM provider callables inside the service. | Stale retriever/LLM after `cli index-policies` or when Ollama starts after the API | Zero-arg provider callables in `InvestigationService`/`AgentDeps` | Constructor unchanged; `get_llm` runs on each service lookup (probe cached by `llm_probe_ttl_s`) |
+| ADR-016 | Fix cycle 1 / R7: a partial unique index on active investigations per transaction (`running`, `awaiting_approval`) gives cross-process duplicate protection; violations raise `ConflictError`. The proposed `claim_for_decision` compare-and-set was dropped. | CLI and API are separate processes | CAS method on the repo; a transitional status | Decisions are serialised only inside the single API process (one uvicorn worker), which is documented as a limitation |
+| ADR-017 | Fix cycle 1 / R5: process-wide `BoundedSemaphore(2)` (`MAX_CONCURRENT_INVESTIGATIONS`, constant in `api/deps.py`) around background graph runs. Excess jobs wait in their worker thread. Shutdown drains for up to 10 s, and jobs still queued give up (they are marked failed at the next start). | 8 GB RAM; one local LLM; Security L-02 | Unbounded BackgroundTasks; a job queue | Not configurable via `.env` yet |

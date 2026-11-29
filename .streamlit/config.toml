@@ -1,0 +1,13 @@
+# Local-only Streamlit settings (no telemetry, localhost bind).
+[browser]
+gatherUsageStats = false
+
+[server]
+address = "127.0.0.1"
+port = 8501
+headless = true
+enableCORS = true
+enableXsrfProtection = true
+
+[client]
+toolbarMode = "minimal"
