@@ -59,6 +59,112 @@ flowchart LR
 
 For the full design (interface contracts, schema, agent state, fallbacks and security boundaries) see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions are in [docs/DECISIONS.md](docs/DECISIONS.md) (ADR-001 to ADR-017).
 
+### Architecture diagram
+
+The same system drawn top to bottom, with the module that owns each part, so every box can be found in the code.
+
+```mermaid
+flowchart TB
+    subgraph Inputs["Inputs"]
+        direction LR
+        GEN["Synthetic generator<br/>data/generator.py, seeded"]
+        POL[("data/policies<br/>10 synthetic policy .md files")]
+    end
+
+    subgraph Offline["Offline pipeline, python -m fraudintel.cli"]
+        ING["ingest<br/>data/ingest.py, pydantic checks"]
+        TRN["train or retrain<br/>ml/train.py, GBM, SHAP, if_better promotion"]
+        SCO["score-all<br/>ml/scoring.py, fills the flagged queue"]
+        IDX["index-policies<br/>rag/indexer.py, chunk and embed"]
+    end
+
+    subgraph Store["Storage"]
+        DB[("data/app.db SQLite<br/>transactions, scores, investigations,<br/>audit_log, policy_chunks")]
+        REG[("artifacts/models/vN<br/>model and metrics.json")]
+        CK[("data/checkpoints.db<br/>LangGraph checkpoints")]
+        RPT[("reports/generated<br/>Markdown reports")]
+    end
+
+    subgraph Front["Interfaces"]
+        AN(["Investigator"])
+        UI["Streamlit UI, ui/app.py and ui/pages<br/>queue, detail, investigations, metrics, policy search"]
+        API["FastAPI, api/main.py and api/routes<br/>127.0.0.1:8000, X-API-Key"]
+    end
+
+    subgraph Agent["Investigation agent, src/fraudintel/agent"]
+        SVC["InvestigationService<br/>service.py, per-investigation lock"]
+        GRAPH["LangGraph workflow<br/>graph.py and nodes.py"]
+        SCORER["FraudScorer<br/>ml/scoring.py, probability and SHAP"]
+        RET["PolicyRetriever<br/>rag/retriever.py, vector else BM25"]
+        NARR["assess_risk narrative<br/>llm/factory.py, prompts.py"]
+        RULES["Deterministic action<br/>rules.py"]
+    end
+
+    subgraph Ext["Local model services, optional"]
+        direction LR
+        OLL["Ollama localhost:11434<br/>llama3.2:3b, nomic-embed-text"]
+        TPL["TemplateLLM and HashingEmbedder<br/>llm/fallback.py"]
+    end
+
+    GEN -- "transactions.csv" --> ING
+    ING --> DB
+    DB --> TRN
+    TRN --> REG
+    REG --> SCO
+    SCO -- "scores" --> DB
+    POL --> IDX
+    IDX -- "policy_chunks" --> DB
+
+    AN --> UI
+    UI -- "HTTP with X-API-Key" --> API
+    API --> SVC
+    SVC --> GRAPH
+    SVC -- "investigations, audit_log" --> DB
+    GRAPH --> SCORER
+    GRAPH --> RET
+    GRAPH --> NARR
+    GRAPH --> RULES
+    GRAPH -- "pause and resume" --> CK
+    GRAPH -- "finalize" --> RPT
+    REG -- "current model" --> SCORER
+    DB -- "policy_chunks" --> RET
+    NARR -. "if reachable" .-> OLL
+    RET -. "query embeddings, if reachable" .-> OLL
+    NARR -. "fallback" .-> TPL
+```
+
+The offline pipeline runs first: it validates and loads the synthetic transactions, trains a model into the versioned registry, scores every transaction and indexes the policy documents, all into `data/app.db`. The analyst then works only through the Streamlit UI, which calls the FastAPI app over HTTP. The API hands each investigation to `InvestigationService`, which drives the LangGraph workflow and keeps its state in `data/checkpoints.db` so a paused investigation survives a restart. Ollama is optional: without it the narrative comes from a template and policy search uses BM25 or the hashing embedder, and the action always comes from `rules.py`, never from the model text.
+
+### Step-by-step flow
+
+What happens to one investigation, from the analyst's click to the finished report.
+
+```mermaid
+flowchart TD
+    S(["Start: analyst clicks Start investigation"]) --> Q{"Transaction exists, fewer than 8 jobs queued, none already active?"}
+    Q -- "no" --> REF(["Refused: 404, 503 or 409, nothing created"])
+    Q -- "yes" --> C["Create investigation as running, API answers 202"]
+    C --> L["load_context: transaction and prior customer history"]
+    L --> LF{"Transaction loaded?"}
+    LF -- "no" --> F(["Status failed"])
+    LF -- "yes" --> SC["score_and_explain: probability, risk band, SHAP drivers, pattern hints"]
+    SC --> R["retrieve_evidence: policy search per pattern and for the action"]
+    R --> N{"Ollama reachable and narrative valid within the retries?"}
+    N -- "yes" --> NL["Narrative from the LLM"]
+    N -- "no" --> NT["Narrative from the template"]
+    NL --> RC["recommend: rule matrix picks the action from risk band, patterns and amount"]
+    NT --> RC
+    RC --> H["human_review interrupt: checkpoint saved, status awaiting_approval"]
+    H --> AD["Analyst approves, rejects or overrides"]
+    AD --> FIN["finalize: final action, Markdown report, audit rows"]
+    FIN --> OK{"Finalize succeeded?"}
+    OK -- "yes" --> DONE(["Status completed, report ready to download"])
+    OK -- "no" --> KEEP["Decision kept, still awaiting_approval, API answers 503"]
+    KEEP -- "same decision resubmitted" --> FIN
+```
+
+A new investigation is refused before anything is stored when the transaction is unknown (404), when 8 jobs are already queued or running (503), or when the transaction already has an active investigation (409). The narrative step tries the local LLM first and falls back to the deterministic template if Ollama is down or its output fails validation after the retries. The action comes from the rule matrix: low risk clears or monitors, medium asks for step-up authentication, and high risk blocks and contacts the customer or escalates to compliance for large amounts or account takeover and high-risk merchant patterns. On the decision, approve keeps the recommended action, reject sets it to clear and override uses the analyst's choice; if finalising fails, the decision is kept and resubmitting the same decision retries it.
+
 ## Tech stack
 
 | Component | Choice | Why |
